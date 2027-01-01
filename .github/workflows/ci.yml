@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - run: pytest
+
+  docker:
+    name: Full stack in Docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose up --build -d --wait api
+      - name: Query the running API
+        run: |
+          base=http://127.0.0.1:8000
+          curl --fail --silent "$base/health"
+          curl --fail --silent "$base/api/v1/portfolio/summary?month=2026-12"
+          curl --fail --silent "$base/api/v1/portfolio/vintage?product=Business%20Loan&state=Rajasthan"
+      - run: python -m scripts.load_test --requests 50 | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash -o pipefail {0}
+      - if: failure()
+        run: docker compose logs
