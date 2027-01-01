@@ -28,11 +28,16 @@ SELECT snapshot_month, product, sum(outstanding_principal),
 FROM {source} GROUP BY snapshot_month, product
 """
 ROLL_RATES = """
-SELECT min(a.dpd / 31, 3), min(b.dpd / 31, 3), count(*)
-FROM (SELECT * FROM {source} WHERE snapshot_month = '2026-11-01') a
-JOIN (SELECT * FROM {source} WHERE snapshot_month = '2026-12-01') b ON a.loan_id = b.loan_id
-GROUP BY 1, 2
+SELECT before.overdue, after.overdue, count(*)
+FROM (SELECT loan_id, {bucket} AS overdue FROM {source} WHERE snapshot_month = '2026-11-01') before
+JOIN (SELECT loan_id, {bucket} AS overdue FROM {source} WHERE snapshot_month = '2026-12-01') after
+  ON before.loan_id = after.loan_id
+GROUP BY before.overdue, after.overdue
 """
+BUCKET = (
+    "CASE WHEN dpd = 0 THEN 0 WHEN dpd <= 30 THEN 1 WHEN dpd <= 60 THEN 2 "
+    "WHEN dpd <= 90 THEN 3 ELSE 4 END"
+)
 QUERIES = {
     "One-month summary": SUMMARY,
     "Full trend by product": TREND,
@@ -72,6 +77,13 @@ def median_ms(run: Callable[[], object], runs: int) -> float:
     return statistics.median(timings)
 
 
+def comparable(rows: list[tuple]) -> list[tuple]:
+    """Ignore row order, date types and the last digits of floating point sums."""
+    return sorted(
+        tuple(round(v, -2) if isinstance(v, float) else str(v) for v in row) for row in rows
+    )
+
+
 def size_mb(*paths: Path) -> float:
     return sum(path.stat().st_size for path in paths) / 1e6
 
@@ -94,13 +106,15 @@ def main() -> None:
 
     con = duckdb.connect()
     con.execute("SET threads = 4")
-    # DuckDB has no two-argument scalar min(), which SQLite uses for the bucket number.
-    con.execute("CREATE MACRO bucket(dpd) AS least(dpd // 31, 3)")
     rows = con.execute(f"SELECT count(*) FROM {parquet}").fetchone()[0]
     con.execute(f"COPY (SELECT * FROM {parquet}) TO '{csv_path.as_posix()}' (HEADER)")
     db = build_sqlite(con, parquet, sqlite_path)
 
-    sources = {"Parquet + DuckDB": parquet, "CSV + DuckDB": f"read_csv('{csv_path.as_posix()}')"}
+    stores = {
+        "Parquet + DuckDB": (con, parquet),
+        "CSV + DuckDB": (con, f"read_csv('{csv_path.as_posix()}')"),
+        "SQLite + index": (db, "loans"),
+    }
     sizes = {
         "Parquet + DuckDB": size_mb(*(file for p in partitions for file in p.glob("*.parquet"))),
         "CSV + DuckDB": size_mb(csv_path),
@@ -113,20 +127,18 @@ def main() -> None:
     print("| Query | " + " | ".join(sizes) + " |")
     print("|---|" + "---:|" * len(sizes))
     for name, sql in QUERIES.items():
-        duck_sql = sql.replace("min(a.dpd / 31, 3)", "bucket(a.dpd)").replace(
-            "min(b.dpd / 31, 3)", "bucket(b.dpd)"
-        )
         answers, cells = [], []
-        for source in sources.values():
-            text = duck_sql.format(source=source)
-            answers.append(con.execute(text).fetchall())
-            cells.append(median_ms(lambda text=text: con.execute(text).fetchall(), args.runs))
-        text = sql.format(source="loans")
-        answers.append(db.execute(text).fetchall())
-        cells.append(median_ms(lambda text=text: db.execute(text).fetchall(), args.runs))
-        counts = {sum(row[-1] if name.startswith("Month") else 1 for row in a) for a in answers}
-        assert len(counts) == 1, f"{name}: the three stores returned different results"
-        print(f"| {name} | " + " | ".join(f"{cell:,.0f} ms" for cell in cells) + " |")
+        for connection, source in stores.values():
+            text = sql.format(source=source, bucket=BUCKET)
+
+            def run(connection=connection, text=text) -> list[tuple]:
+                return connection.execute(text).fetchall()
+
+            answers.append(comparable(run()))
+            cells.append(f"{median_ms(run, args.runs):,.0f} ms")
+        if any(answer != answers[0] for answer in answers):
+            raise RuntimeError(f"{name}: the formats returned different results")
+        print(f"| {name} | " + " | ".join(cells) + " |")
     print("| Size on disk | " + " | ".join(f"{size:,.0f} MB" for size in sizes.values()) + " |")
 
     db.close()

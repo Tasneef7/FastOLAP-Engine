@@ -58,11 +58,17 @@ SMA-1 (31–60), SMA-2 (61–90) and NPA (more than 90).
 
 ## How fast is it?
 
-The same rows and the same queries in three formats. All three return identical counts:
+The same 3.5 million rows (12 months) and the same queries in three formats. The script
+fails if the results differ:
 
-<!-- BENCHMARK -->
+| Query | **Parquet + DuckDB** | CSV + DuckDB | SQLite with index |
+|---|---:|---:|---:|
+| Summary of one month | **13 ms** | 960 ms | 202 ms |
+| Trend over 12 months | **126 ms** | 1,133 ms | 6,503 ms |
+| Compare two months loan by loan | **32 ms** | 1,897 ms | 816 ms |
+| Size on disk | **47 MB** | 300 MB | 369 MB |
 
-Measured on a laptop (Intel i5-8300H, 4 cores). Run it yourself with `python -m scripts.benchmark`.
+Median times on a laptop (Intel i5-8300H, 4 cores). Run it yourself with `python -m scripts.benchmark`.
 
 Parquet wins for two reasons. The files are split by month, so a question about one month opens one
 file. And the format stores each column separately, so a query reads only the columns it needs.
